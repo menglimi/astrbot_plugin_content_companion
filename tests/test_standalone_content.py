@@ -193,3 +193,29 @@ def test_release_has_no_independent_page() -> None:
     assert "独立页面" in metadata
     page_root = root / "pages" / "qzone-companion"
     assert not page_root.exists() or not any(page_root.iterdir())
+
+
+def test_qzone_call_forwards_payload_to_page_handler() -> None:
+    seen: list[dict] = []
+
+    class PageAPI:
+        async def publish_qzone_post(self, payload: dict) -> dict:
+            seen.append(payload)
+            return {"ok": True, "data": payload}
+
+        async def get_qzone_status(self) -> dict:
+            return {"ok": True, "status": "ready"}
+
+    host = SimpleNamespace(page_api=PageAPI())
+    plugin = ContentCompanionPlugin.__new__(ContentCompanionPlugin)
+    plugin.config = {}
+    plugin.host = SimpleNamespace(data={})
+    plugin._host_plugin = lambda: host
+
+    async def run() -> None:
+        result = await plugin.qzone_call("publish", {"content": "今天也很好"})
+        assert result == {"ok": True, "data": {"content": "今天也很好"}}
+        assert seen == [{"content": "今天也很好"}]
+        assert await plugin.qzone_call("status", {}) == {"ok": True, "status": "ready"}
+
+    asyncio.run(run())

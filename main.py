@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import sys
 import time
@@ -646,7 +647,31 @@ class ContentCompanionPlugin(Star):
         if not callable(handler):
             return {"ok": False, "message": "陪伴主插件未加载或 QQ 空间操作不可用"}
         try:
-            return await handler()
+            params = list(inspect.signature(handler).parameters.values())
+            if not params:
+                return await handler()
+            if any(param.kind is inspect.Parameter.VAR_POSITIONAL for param in params):
+                return await handler(payload)
+            named = [
+                param for param in params
+                if param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            ]
+            has_var_kwargs = any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params)
+            if has_var_kwargs and not named:
+                return await handler(**payload)
+            if len(named) == 1:
+                param = named[0]
+                if param.name not in payload:
+                    return await handler(payload)
+                if not has_var_kwargs:
+                    return await handler(payload[param.name])
+                kwargs = {param.name: payload[param.name]}
+                kwargs.update({key: value for key, value in payload.items() if key != param.name})
+                return await handler(**kwargs)
+            kwargs = {param.name: payload[param.name] for param in named if param.name in payload}
+            if has_var_kwargs:
+                kwargs.update({key: value for key, value in payload.items() if key not in kwargs})
+            return await handler(**kwargs)
         except Exception as exc:
             logger.warning("[ContentCompanion] QQ 空间操作失败: %s", str(exc)[:160])
             return {"ok": False, "message": str(exc)[:160]}
