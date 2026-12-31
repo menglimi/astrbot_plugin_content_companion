@@ -73,6 +73,39 @@ def get_content_companion_api() -> Any | None:
     return getattr(_active_plugin, "extension_api", None) if _active_plugin is not None else None
 
 
+class _CreativeHostShim(CreativeMixin):
+    """Expose CreativeMixin methods against a non-mixin host owner."""
+
+    def __init__(self, owner: Any) -> None:
+        object.__setattr__(self, "_creative_owner", owner)
+
+    @property
+    def data(self) -> Any:
+        return self._creative_owner.data
+
+    @data.setter
+    def data(self, value: Any) -> None:
+        self._creative_owner.data = value
+
+    def _save_data_sync(self, *, sections: set[str] | None = None) -> None:
+        owner = self._creative_owner
+        saver = getattr(owner, "_save_data_sync", None)
+        if not callable(saver):
+            saver = getattr(owner, "_save_data_now_sync", None)
+        if not callable(saver):
+            raise AttributeError("creative host has no sync persistence method")
+        saver(sections=sections)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._creative_owner, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in {"_creative_owner", "data"}:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._creative_owner, name, value)
+
+
 class ContentCompanionExtensionAPI:
     """Stable API; the host remains the compatibility data owner for now."""
 
@@ -114,7 +147,10 @@ class ContentCompanionExtensionAPI:
         implementation = getattr(CreativeMixin, method, None)
         if not callable(implementation):
             return None
-        return await implementation(self._owner(owner), *args, **kwargs)
+        target = self._owner(owner)
+        if not isinstance(target, CreativeMixin):
+            target = _CreativeHostShim(target)
+        return await implementation(target, *args, **kwargs)
 
     async def advance_creative_projects(self, owner: Any) -> bool:
         await self._call(owner, "_maybe_advance_creative_projects")

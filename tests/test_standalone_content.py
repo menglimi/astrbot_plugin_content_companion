@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+from astrbot_plugin_content_companion.creative import CreativeMixin
 from astrbot_plugin_content_companion.main import (
     ContentCompanionExtensionAPI,
     ContentCompanionPlugin,
@@ -182,6 +183,46 @@ def test_extension_status_requires_private_companion_host() -> None:
     assert status["available"] is False
     assert status["mode"] == "unavailable"
     assert status["reason"] == "private_companion_required"
+
+
+def test_hosted_call_binds_creative_mixin_through_host_shim(monkeypatch) -> None:
+    async def run() -> None:
+        owner = SimpleNamespace(
+            data={
+                "creative_projects": [
+                    {
+                        "id": "p1",
+                        "title": "旧作",
+                        "status": "drafting",
+                        "current_chars": 300,
+                        "target_chars": 300,
+                        "next_advance_at": 0,
+                    }
+                ]
+            },
+            enable_creative_writing=True,
+            creative_chars_per_session=220,
+            creative_max_active_projects=1,
+            default_style="",
+            schedule_persona_prompt="",
+            bot_name="",
+            _data_lock=asyncio.Lock(),
+            saved=[],
+        )
+        owner._save_data_sync = lambda *, sections=None: owner.saved.append(sections)
+        api = ContentCompanionExtensionAPI(SimpleNamespace(host=owner))
+
+        await api._call(owner, "_maybe_advance_creative_projects")
+
+        assert owner.data["creative_projects"][0]["status"] == "finished"
+        assert owner.saved == [{"creative_projects"}]
+
+    monkeypatch.setattr(
+        CreativeMixin,
+        "_bot_currently_idle_for_creative_writing",
+        lambda self: True,
+    )
+    asyncio.run(run())
 
 
 def test_release_has_no_independent_page() -> None:
