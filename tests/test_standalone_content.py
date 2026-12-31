@@ -31,6 +31,36 @@ def test_standalone_host_uses_utf8_state_file(tmp_path: Path) -> None:
     assert payload["creative_projects"][0]["title"] == "雨夜故事"
 
 
+def test_advance_now_persists_forced_advance(tmp_path: Path) -> None:
+    plugin = _Plugin()
+    host = StandaloneCreativeHost.__new__(StandaloneCreativeHost)
+    host.plugin = plugin
+    host.data_dir = str(tmp_path)
+    host.data_path = tmp_path / "creative_state.json"
+    host.data = {
+        "creative_projects": [
+            {"id": "one", "title": "第一篇", "status": "drafting", "next_advance_at": 9999999999}
+        ]
+    }
+    advanced: list[str] = []
+
+    async def fake_advance() -> None:
+        project = host.data["creative_projects"][0]
+        if project["next_advance_at"] == 0:
+            advanced.append(project["id"])
+
+    host._maybe_advance_creative_projects = fake_advance
+    api = ContentCompanionExtensionAPI(SimpleNamespace(host=host))
+
+    result = asyncio.run(api.advance_now(None, "one"))
+
+    assert result["id"] == "one"
+    assert host.data["creative_projects"][0]["next_advance_at"] == 0
+    assert advanced == ["one"]
+    payload = json.loads(host.data_path.read_text(encoding="utf-8"))
+    assert payload["creative_projects"][0]["next_advance_at"] == 0
+
+
 def test_extension_api_lists_and_selects_projects() -> None:
     host = SimpleNamespace(
         _creative_projects=lambda: [
