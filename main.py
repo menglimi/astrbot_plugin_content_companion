@@ -168,10 +168,20 @@ class ContentCompanionExtensionAPI:
 
     async def advance_now(self, owner: Any | None, selector: str = "") -> dict[str, Any] | None:
         host = self._owner(owner)
-        project = self.get_project(owner, selector)
+        projects = [item for item in host._creative_projects() if isinstance(item, dict)]
+        selector = str(selector or "").strip()
+        project = None
+        if selector:
+            for item in projects:
+                if selector in {str(item.get("id") or ""), str(item.get("title") or "")}:
+                    project = item
+                    break
+        if project is None:
+            project = projects[-1] if projects else None
         if not project:
             return None
         project["next_advance_at"] = 0
+        host._save_creative_state_sync()
         await host._maybe_advance_creative_projects()
         return self.get_project(owner, str(project.get("id") or ""))
 
