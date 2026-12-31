@@ -1849,86 +1849,97 @@ class CreativeMixin:
         now = _now_ts()
         changed = False
         creative_record_payload: tuple[dict[str, Any], str, dict[str, Any] | None] | None = None
+        advancing_ids = getattr(self, "_creative_advancing_ids", None)
+        if not isinstance(advancing_ids, set):
+            advancing_ids = set()
+            self._creative_advancing_ids = advancing_ids
         for project in projects:
             if project.get("status") != "drafting":
                 continue
             if now < _safe_float(project.get("next_advance_at"), 0):
                 continue
-            budget = int(self._creative_chars_per_session() * random.uniform(0.72, 1.18))
-            budget = max(60, min(1200, budget))
-            remaining = _safe_int(project.get("target_chars"), 2400, 300, 5200) - _safe_int(project.get("current_chars"), 0, 0)
-            if remaining <= 0:
-                project["status"] = "finished"
-                changed = True
+            project_id = str(project.get("id") or "").strip()
+            if not project_id or project_id in advancing_ids:
                 continue
+            advancing_ids.add(project_id)
             try:
-                chunk = await self._generate_creative_chunk(project, min(budget, max(70, remaining)))
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                delay_minutes = self._defer_creative_project_advance(
-                    project,
-                    now=now,
-                    reason=f"创作生成失败: {_single_line(exc, 140)}",
-                )
-                logger.warning(
-                    "[PrivateCompanion] 创作推进失败,已保留项目并退避: project=%s failures=%s delay=%sm error=%s",
-                    _single_line(project.get("id"), 32),
-                    _safe_int(project.get("advance_failure_count"), 1, 1),
-                    delay_minutes,
-                    _single_line(exc, 140),
-                )
+                budget = int(self._creative_chars_per_session() * random.uniform(0.72, 1.18))
+                budget = max(60, min(1200, budget))
+                remaining = _safe_int(project.get("target_chars"), 2400, 300, 5200) - _safe_int(project.get("current_chars"), 0, 0)
+                if remaining <= 0:
+                    project["status"] = "finished"
+                    changed = True
+                    continue
+                try:
+                    chunk = await self._generate_creative_chunk(project, min(budget, max(70, remaining)))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    delay_minutes = self._defer_creative_project_advance(
+                        project,
+                        now=now,
+                        reason=f"创作生成失败: {_single_line(exc, 140)}",
+                    )
+                    logger.warning(
+                        "[PrivateCompanion] 创作推进失败,已保留项目并退避: project=%s failures=%s delay=%sm error=%s",
+                        _single_line(project.get("id"), 32),
+                        _safe_int(project.get("advance_failure_count"), 1, 1),
+                        delay_minutes,
+                        _single_line(exc, 140),
+                    )
+                    changed = True
+                    break
+                if not chunk:
+                    delay_minutes = self._defer_creative_project_advance(
+                        project,
+                        now=now,
+                        reason="生成结果为空、重复或未通过质量复核",
+                    )
+                    logger.info(
+                        "[PrivateCompanion] 创作片段未通过质量门,本轮不写入书柜: project=%s failures=%s delay=%sm",
+                        _single_line(project.get("id"), 32),
+                        _safe_int(project.get("advance_failure_count"), 1, 1),
+                        delay_minutes,
+                    )
+                    changed = True
+                    break
+                chunks = project.setdefault("draft_chunks", [])
+                if not isinstance(chunks, list):
+                    chunks = []
+                    project["draft_chunks"] = chunks
+                chunks.append({
+                    "at": now,
+                    "text": chunk,
+                    "chars": len(chunk),
+                })
+                del chunks[:-40]
+                story_bible = self._get_or_create_story_bible(project)
+                extract = await self._post_generation_extract(project, story_bible, chunk, len(chunks))
+                pool = self._get_or_create_memory_pool(project)
+                self._add_memory_entry(pool, str(project.get("id") or ""), "scene", chunk, story_bible.get("recent_keywords", []), importance=3)
+                if isinstance(extract, dict):
+                    new_threads = extract.get("new_threads") if isinstance(extract.get("new_threads"), list) else []
+                    important_facts = extract.get("important_facts") if isinstance(extract.get("important_facts"), list) else []
+                    if new_threads:
+                        self._add_memory_entry(pool, str(project.get("id") or ""), "theme", f"新线索: {_single_line(new_threads[0], 120)}", [str(t) for t in new_threads[:3]], importance=4)
+                    if important_facts:
+                        self._add_memory_entry(pool, str(project.get("id") or ""), "fact", f"必须记住: {_single_line(important_facts[0], 160)}", [str(f) for f in important_facts[:3]], importance=5)
+                    nd = _single_line(extract.get("next_direction"), 120)
+                    if nd:
+                        project["next_hint"] = nd
+                project["current_chars"] = _safe_int(project.get("current_chars"), 0, 0) + len(chunk)
+                project["last_advanced_at"] = now
+                project["next_advance_at"] = now + random.randint(95, 320) * 60
+                project["advance_failure_count"] = 0
+                project.pop("last_advance_failed_at", None)
+                project.pop("last_advance_error", None)
+                if project["current_chars"] >= _safe_int(project.get("target_chars"), 2400, 300, 5200):
+                    project["status"] = "finished"
+                creative_record_payload = (dict(project), chunk, extract if isinstance(extract, dict) else None)
                 changed = True
                 break
-            if not chunk:
-                delay_minutes = self._defer_creative_project_advance(
-                    project,
-                    now=now,
-                    reason="生成结果为空、重复或未通过质量复核",
-                )
-                logger.info(
-                    "[PrivateCompanion] 创作片段未通过质量门,本轮不写入书柜: project=%s failures=%s delay=%sm",
-                    _single_line(project.get("id"), 32),
-                    _safe_int(project.get("advance_failure_count"), 1, 1),
-                    delay_minutes,
-                )
-                changed = True
-                break
-            chunks = project.setdefault("draft_chunks", [])
-            if not isinstance(chunks, list):
-                chunks = []
-                project["draft_chunks"] = chunks
-            chunks.append({
-                "at": now,
-                "text": chunk,
-                "chars": len(chunk),
-            })
-            del chunks[:-40]
-            story_bible = self._get_or_create_story_bible(project)
-            extract = await self._post_generation_extract(project, story_bible, chunk, len(chunks))
-            pool = self._get_or_create_memory_pool(project)
-            self._add_memory_entry(pool, str(project.get("id") or ""), "scene", chunk, story_bible.get("recent_keywords", []), importance=3)
-            if isinstance(extract, dict):
-                new_threads = extract.get("new_threads") if isinstance(extract.get("new_threads"), list) else []
-                important_facts = extract.get("important_facts") if isinstance(extract.get("important_facts"), list) else []
-                if new_threads:
-                    self._add_memory_entry(pool, str(project.get("id") or ""), "theme", f"新线索: {_single_line(new_threads[0], 120)}", [str(t) for t in new_threads[:3]], importance=4)
-                if important_facts:
-                    self._add_memory_entry(pool, str(project.get("id") or ""), "fact", f"必须记住: {_single_line(important_facts[0], 160)}", [str(f) for f in important_facts[:3]], importance=5)
-                nd = _single_line(extract.get("next_direction"), 120)
-                if nd:
-                    project["next_hint"] = nd
-            project["current_chars"] = _safe_int(project.get("current_chars"), 0, 0) + len(chunk)
-            project["last_advanced_at"] = now
-            project["next_advance_at"] = now + random.randint(95, 320) * 60
-            project["advance_failure_count"] = 0
-            project.pop("last_advance_failed_at", None)
-            project.pop("last_advance_error", None)
-            if project["current_chars"] >= _safe_int(project.get("target_chars"), 2400, 300, 5200):
-                project["status"] = "finished"
-            creative_record_payload = (dict(project), chunk, extract if isinstance(extract, dict) else None)
-            changed = True
-            break
+            finally:
+                advancing_ids.discard(project_id)
         self.data["creative_projects"] = projects
         async with self._data_lock:
             if self._maybe_schedule_creative_share():
