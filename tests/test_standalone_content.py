@@ -193,3 +193,68 @@ def test_release_has_no_independent_page() -> None:
     assert "独立页面" in metadata
     page_root = root / "pages" / "qzone-companion"
     assert not page_root.exists() or not any(page_root.iterdir())
+
+
+def test_creative_advance_reentry_does_not_duplicate_chunk() -> None:
+    async def run() -> None:
+        host = StandaloneCreativeHost.__new__(StandaloneCreativeHost)
+        host.enable_creative_writing = True
+        host.data = {
+            "creative_projects": [
+                {
+                    "id": "p1",
+                    "status": "drafting",
+                    "next_advance_at": 0,
+                    "target_chars": 2400,
+                    "current_chars": 0,
+                    "draft_chunks": [],
+                }
+            ]
+        }
+        host._data_lock = asyncio.Lock()
+        host._creative_has_pending_proactive_plan = lambda: False
+        host._bot_currently_idle_for_creative_writing = lambda: True
+
+        async def _no_start(*, idle_checked: bool = False) -> bool:
+            return False
+
+        async def _no_extract(*_args, **_kwargs):
+            return None
+
+        host._maybe_start_creative_project = _no_start
+        host._creative_chars_per_session = lambda: 100
+        host._save_creative_state_sync = lambda: None
+        host._maybe_schedule_creative_share = lambda: False
+        host._creative_cover_candidate_id = lambda: ""
+        host._get_or_create_story_bible = lambda _project: {}
+        host._get_or_create_memory_pool = lambda _project: []
+        host._add_memory_entry = lambda *_args, **_kwargs: None
+        host._post_generation_extract = _no_extract
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls = 0
+
+        async def _generate(_project, _budget: int) -> str:
+            nonlocal calls
+            calls += 1
+            started.set()
+            await release.wait()
+            return "x" * 80
+
+        host._generate_creative_chunk = _generate
+
+        first = asyncio.create_task(host._maybe_advance_creative_projects())
+        await started.wait()
+        host.data["creative_projects"][0]["next_advance_at"] = 0
+        await host._maybe_advance_creative_projects()
+        release.set()
+        await first
+
+        project = host.data["creative_projects"][0]
+        assert calls == 1
+        assert len(project["draft_chunks"]) == 1
+        assert project["current_chars"] == 80
+        assert not host._creative_advancing_ids
+
+    asyncio.run(run())
